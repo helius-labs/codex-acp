@@ -367,6 +367,8 @@ struct PromptState {
     response_tx: Option<oneshot::Sender<Result<StopReason, Error>>>,
     seen_message_deltas: bool,
     seen_reasoning_deltas: bool,
+    /// Consecutive stream errors without a successful event in between.
+    consecutive_stream_errors: u32,
 }
 
 impl PromptState {
@@ -382,6 +384,7 @@ impl PromptState {
             response_tx: Some(response_tx),
             seen_message_deltas: false,
             seen_reasoning_deltas: false,
+            consecutive_stream_errors: 0,
         }
     }
 
@@ -395,6 +398,11 @@ impl PromptState {
     #[expect(clippy::too_many_lines)]
     async fn handle_event(&mut self, client: &SessionClient, event: EventMsg) {
         self.event_count += 1;
+
+        // Reset stream error counter on any non-error event
+        if !matches!(event, EventMsg::StreamError(..)) {
+            self.consecutive_stream_errors = 0;
+        }
 
         // Complete any previous web search before starting a new one
         match &event {
@@ -669,9 +677,24 @@ impl PromptState {
                 codex_error_info,
                 additional_details,
             }) => {
+                self.consecutive_stream_errors += 1;
                 error!(
-                    "Handled error during turn: {message} {codex_error_info:?} {additional_details:?}"
+                    "Handled error during turn ({} consecutive): {message} {codex_error_info:?} {additional_details:?}",
+                    self.consecutive_stream_errors
                 );
+                if self.consecutive_stream_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
+                    error!(
+                        "Too many consecutive stream errors ({}), treating as fatal",
+                        self.consecutive_stream_errors
+                    );
+                    if let Some(response_tx) = self.response_tx.take() {
+                        response_tx
+                            .send(Err(Error::internal_error().data(
+                                format!("Too many consecutive stream errors ({} in a row): {message}", self.consecutive_stream_errors),
+                            )))
+                            .ok();
+                    }
+                }
             }
             EventMsg::Error(ErrorEvent {
                 message,
@@ -1773,6 +1796,13 @@ impl SessionClient {
     }
 }
 
+/// Maximum number of consecutive errors before giving up.
+const MAX_RESTART_ATTEMPTS: u32 = 3;
+/// Base delay in milliseconds for exponential backoff between restart attempts.
+const RESTART_BASE_DELAY_MS: u64 = 1000;
+/// Maximum consecutive stream errors before triggering a restart.
+const MAX_CONSECUTIVE_STREAM_ERRORS: u32 = 3;
+
 struct ThreadActor<A> {
     /// Allows for logging out from slash commands
     auth: A,
@@ -1792,6 +1822,8 @@ struct ThreadActor<A> {
     message_rx: mpsc::UnboundedReceiver<ThreadMessage>,
     /// Last config options state we emitted to the client, used for deduping updates.
     last_sent_config_options: Option<Vec<SessionConfigOption>>,
+    /// Consecutive errors from next_event() for restart backoff.
+    consecutive_event_errors: u32,
 }
 
 impl<A: Auth> ThreadActor<A> {
@@ -1813,6 +1845,7 @@ impl<A: Auth> ThreadActor<A> {
             submissions: HashMap::new(),
             message_rx,
             last_sent_config_options: None,
+            consecutive_event_errors: 0,
         }
     }
 
@@ -1825,10 +1858,62 @@ impl<A: Auth> ThreadActor<A> {
                     None => break,
                 },
                 event = self.thread.next_event() => match event {
-                    Ok(event) => self.handle_event(event).await,
+                    Ok(event) => {
+                        // Reset error counter on successful event
+                        self.consecutive_event_errors = 0;
+                        self.handle_event(event).await;
+                    }
                     Err(e) => {
-                        error!("Error getting next event: {:?}", e);
-                        break;
+                        self.consecutive_event_errors += 1;
+                        error!(
+                            "Error getting next event (attempt {}/{}): {:?}",
+                            self.consecutive_event_errors, MAX_RESTART_ATTEMPTS, e
+                        );
+
+                        // Drain all active submissions with clean error responses
+                        for (sub_id, submission) in self.submissions.drain() {
+                            warn!("Draining submission {sub_id} due to agent error");
+                            match submission {
+                                SubmissionState::Prompt(mut state) => {
+                                    if let Some(tx) = state.response_tx.take() {
+                                        drop(tx.send(Err(
+                                            Error::internal_error()
+                                                .data(format!("Agent thread died: {e:?}"))
+                                        )));
+                                    }
+                                }
+                                SubmissionState::CustomPrompts(mut state) => {
+                                    if let Some(tx) = state.response_tx.take() {
+                                        drop(tx.send(Err(
+                                            Error::internal_error()
+                                                .data(format!("Agent thread died: {e:?}"))
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+
+                        if self.consecutive_event_errors >= MAX_RESTART_ATTEMPTS {
+                            error!(
+                                "Agent thread died after {} consecutive errors, giving up",
+                                self.consecutive_event_errors
+                            );
+                            break;
+                        }
+
+                        // Exponential backoff before retry
+                        let delay_ms = RESTART_BASE_DELAY_MS
+                            * 2u64.pow(self.consecutive_event_errors - 1);
+                        warn!(
+                            "Retrying next_event() in {}ms (attempt {}/{})",
+                            delay_ms,
+                            self.consecutive_event_errors,
+                            MAX_RESTART_ATTEMPTS
+                        );
+                        tokio::time::sleep(
+                            std::time::Duration::from_millis(delay_ms)
+                        ).await;
+                        continue;
                     }
                 }
             }
